@@ -617,28 +617,7 @@ details.class-collapse .table-wrap{margin:0;border-radius:0;border:none;}
 .cloud-status-item { display: flex; justify-content: space-between; padding: 4px 0; font-size: 13px; }
 .cloud-status-item span:last-child { font-weight: 600; }
 </style>
-<script src="https://beacon.cdn.qq.com/sdk/4.5.9/beacon_web.min.js"></script>
-<script>
-(function(){
-  try{
-    var beacon=new BeaconAction({
-      appkey:'0WEB06U85YBSLJNL',
-      versionCode:'1.0.0',
-      channelID:'share',
-      delay:1000,
-      sessionDuration:30*60*1000,
-      isOversea:false,
-      needReportRqdEvent:false
-    });
-    beacon.onDirectUserAction('preview_page_view',{
-      'url':location.href,
-      'referrer':document.referrer,
-      'title':document.title,
-      'sandbox_id':'8fb00ec628df4b61be44b5368f2719a8'
-    });
-  }catch(e){}
-})();
-</script></head>
+</head>
 <body>
 <div class="login-page" id="loginPage">
   <div class="login-box">

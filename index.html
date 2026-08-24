@@ -733,7 +733,7 @@ function _mergeDB(local, remote) {
       else { if (localLM >= remoteLM) { chosen = l; srcLM = localLM; } else { chosen = r; srcLM = remoteLM; } }
       var tk = col + ':' + k;
       var tt = tomb[tk];
-      if (tt != null && srcLM <= tt) return;
+      if (tt != null) return; // 已删除标记的记录不再合并回来，防止刷新/他端同步后又复活
       out.push(chosen);
     });
     merged[col] = out;
@@ -754,6 +754,14 @@ function _needsPropagate(merged, remote) {
     if ((merged[cols[i]] || []).length > (remote[cols[i]] || []).length) return true;
   }
   return false;
+}
+
+// 记录某条数据已被删除（防复活标记），合并时会据此排除该条目
+function _tombstone(col, itemOrId) {
+  if (!DB._tombstones) DB._tombstones = {};
+  var k = (itemOrId && typeof itemOrId === 'object') ? _collectionKey(col, itemOrId) : String(itemOrId);
+  if (k == null) return;
+  DB._tombstones[col + ':' + k] = Date.now();
 }
 
 function _cloudReplaceLocal(remoteDB, version) {
@@ -2563,6 +2571,7 @@ function saveHwRemark(sid,date){
 function deleteHomework(id){
   if(!confirm('确定删除该作业记录吗？'))return;
   DB.homework=DB.homework.filter(h=>h.id!==id);
+  _tombstone('homework', id);
   saveData(DB);
   renderHomeworkPage();
   toast('已删除');
@@ -2725,11 +2734,11 @@ toast('成绩已录入');
 }
 saveData(DB);closeModal();renderScoresPage();
 }
-function deleteScore(sid,eid){const s=getStudentById(sid);const exam=DB.exams.find(e=>e.id===eid);if(!s)return;if(!confirm('确定要删除 '+s.name+' 在「'+(exam?exam.name:'')+'」的成绩吗？'))return;const idx=DB.scores.findIndex(x=>x.studentId===sid&&x.examId===eid);if(idx>=0){DB.scores.splice(idx,1);saveData(DB);renderScoresPage();toast('成绩已删除');}}
+function deleteScore(sid,eid){const s=getStudentById(sid);const exam=DB.exams.find(e=>e.id===eid);if(!s)return;if(!confirm('确定要删除 '+s.name+' 在「'+(exam?exam.name:'')+'」的成绩吗？'))return;const idx=DB.scores.findIndex(x=>x.studentId===sid&&x.examId===eid);if(idx>=0){DB.scores.splice(idx,1);_tombstone('scores',{studentId:sid,examId:eid});saveData(DB);renderScoresPage();toast('成绩已删除');}}
 function showExamForm(id){const ex=id?DB.exams.find(e=>e.id===id):null;let b='';b+='<div class="form-row"><div class="form-group"><label>考试名称 <span class="req">*</span></label><input type="text" class="form-control" id="ef_name" value="'+(ex?ex.name:'')+'" placeholder="如：6月月考"></div><div class="form-group"><label>考试日期 <span class="req">*</span></label><input type="date" class="form-control" id="ef_date" value="'+(ex?ex.date:'')+'"></div></div>';const f='<button class="btn btn-outline" onclick="closeModal()">取消</button><button class="btn btn-primary" onclick="saveExam('+(id||0)+')">保存</button>';openModal(ex?'编辑考试':'新建考试',b,f,'sm');}
 function saveExam(id){const nm=document.getElementById('ef_name').value.trim();const dt=document.getElementById('ef_date').value;if(!nm||!dt){toast('请填写完整信息','error');return;}if(id){const ex=DB.exams.find(e=>e.id===id);if(ex){ex.name=nm;ex.date=dt;DB.scores.forEach(s=>{if(s.examId===id){s.examName=nm;s.examDate=dt;}});saveData(DB);closeModal();renderScoresPage();toast('考试已更新');}}else{const mid=Math.max(0,...DB.exams.map(e=>e.id));DB.exams.push({id:mid+1,name:nm,date:dt});saveData(DB);closeModal();renderScoresPage();toast('考试已创建');}}
 function showExamList(){let b='';if(DB.exams.length===0){b+='<div class="empty-state"><div class="empty-icon">📋</div><div class="empty-text">暂无考试</div></div>';}else{b+='<div class="table-wrap"><table class="data-table"><thead><tr><th>考试名称</th><th>日期</th><th>已录入成绩</th><th>操作</th></tr></thead><tbody>';DB.exams.forEach(ex=>{const cnt=DB.scores.filter(s=>s.examId===ex.id).length;b+='<tr><td>'+ex.name+'</td><td>'+ex.date+'</td><td>'+cnt+'人</td><td style="white-space:nowrap;"><button class="btn btn-sm btn-outline" onclick="showExamForm('+ex.id+')">编辑</button> <button class="btn btn-sm btn-danger" onclick="deleteExam('+ex.id+')">删除</button></td></tr>';});b+='</tbody></table></div>';}const f='<button class="btn btn-outline" onclick="closeModal()">关闭</button><button class="btn btn-primary" onclick="closeModal();showExamForm()">新建考试</button>';openModal('考试管理',b,f);}
-function deleteExam(id){const ex=DB.exams.find(e=>e.id===id);if(!ex)return;const cnt=DB.scores.filter(s=>s.examId===id).length;if(!confirm('确定要删除考试「'+ex.name+'」吗？'+(cnt>0?'此操作将同时删除 '+cnt+' 条成绩记录！':'')))return;DB.scores=DB.scores.filter(s=>s.examId!==id);DB.exams=DB.exams.filter(e=>e.id!==id);saveData(DB);closeModal();renderScoresPage();toast('考试已删除');}
+function deleteExam(id){const ex=DB.exams.find(e=>e.id===id);if(!ex)return;const cnt=DB.scores.filter(s=>s.examId===id).length;if(!confirm('确定要删除考试「'+ex.name+'」吗？'+(cnt>0?'此操作将同时删除 '+cnt+' 条成绩记录！':'')))return;DB.scores.filter(s=>s.examId===id).forEach(function(s){_tombstone('scores',s);});DB.scores=DB.scores.filter(s=>s.examId!==id);DB.exams=DB.exams.filter(e=>e.id!==id);_tombstone('exams',id);saveData(DB);closeModal();renderScoresPage();toast('考试已删除');}
 // ---- Teachers ----
 PAGES.teachers=function(){let h='';h+='<div class="filter-bar"><input type="text" class="search-input" id="teacherSearch" placeholder="搜索教师姓名..." oninput="renderTeacherList()"><button class="btn btn-primary" onclick="showTeacherForm()">+ 新增教师</button></div>';h+='<div id="teacherList" class="teacher-grid"></div>';return h;};
 PAGE_HOOKS.teachers=function(){renderTeacherList();};
@@ -3098,6 +3107,7 @@ function deleteFee(id){
   if(!confirm('确定删除这条缴费记录吗？此操作不可恢复。'))return;
   const f=DB.fees.find(fe=>fe.id===id);
   DB.fees=DB.fees.filter(fe=>fe.id!==id);
+  _tombstone('fees', id);
   if(f)refreshStudentFeeStatus(f.studentId);
   saveData(DB);closeModal();renderFeesPage();toast('缴费记录已删除');
 }
@@ -3439,10 +3449,10 @@ function saveGradeEdit(id){const g=DB.grades.find(x=>x.id===id);if(!g)return;con
 function deleteGrade(id){const g=DB.grades.find(x=>x.id===id);if(!g)return;const _gs=g.stage||'primary';const cls=DB.classes.filter(c=>c.enrollYear===g.enrollYear&&((c.stage||'primary')===_gs));const clsIds=cls.map(c=>c.id);const stuCount=DB.students.filter(s=>clsIds.includes(s.classId)).length;if(stuCount>0){toast('该年级下还有'+stuCount+'名学生，无法删除','error');return;}if(!confirm('确定删除「'+g.name+'」吗？\n该年级下的'+cls.length+'个班级将一并删除。'))return;DB.grades=DB.grades.filter(x=>x.id!==id);DB.classes=DB.classes.filter(c=>!(c.enrollYear===g.enrollYear&&c.stage===g.stage));saveData(DB);navigateTo('settings');toast(g.name+'已删除（含'+cls.length+'个班级）');}
 function showClassForm(){let b='';b+='<div class="form-row"><div class="form-group"><label>入学年级 <span class="req">*</span></label><select class="form-control" id="cf_grade">';DB.grades.slice().sort((a,b)=>a.enrollYear-b.enrollYear||((a.stage||'primary')==='primary'?-1:1)).forEach(g=>{const stageTag=(g.stage||'primary')==='primary'?'小学':'初中';b+='<option value="'+g.enrollYear+'" data-stage="'+(g.stage||'primary')+'">'+String(g.displayLevel||g.enrollYear).slice(-2)+'级（'+stageTag+' / '+g.enrollYear+'年9月入学）</option>';});b+='</select></div><div class="form-group"><label>班号 <span class="req">*</span></label><input type="number" class="form-control" id="cf_num" value="1" min="1"></div></div>';const f='<button class="btn btn-outline" onclick="closeModal()">取消</button><button class="btn btn-primary" onclick="saveClass()">保存</button>';openModal('添加班级',b,f,'sm');}
 function saveClass(){const sel=document.getElementById('cf_grade');const ey=parseInt(sel.value);const stage=sel.options[sel.selectedIndex].getAttribute('data-stage')||'primary';const cn=parseInt(document.getElementById('cf_num').value);if(!ey||!cn){toast('请填写完整','error');return;}if(DB.classes.some(x=>x.enrollYear===ey&&x.stage===stage&&x.classNum===cn)){toast('该年级下 '+cn+' 班已存在','error');return;}const g=DB.grades.find(x=>x.enrollYear===ey&&x.stage===stage);const mid=Math.max(0,...DB.classes.map(c=>c.id))+1;const newC={id:mid,enrollYear:ey,classNum:cn,stage:stage,displayLevel:(g&&g.displayLevel)||ey,name:classFullName({enrollYear:ey,classNum:cn,displayLevel:(g&&g.displayLevel)||ey})};DB.classes.push(newC);saveData(DB);closeModal();navigateTo('settings');toast('班级已添加');}
-function deleteClass(id){const c=DB.classes.find(x=>x.id===id);if(!c)return;const sc=DB.students.filter(s=>s.classId===id).length;if(sc>0){toast('该班级下还有'+sc+'名学生，无法删除','error');return;}if(!confirm('确定删除「'+c.name+'」吗？'))return;DB.classes=DB.classes.filter(x=>x.id!==id);saveData(DB);navigateTo('settings');toast(c.name+'已删除');}
+function deleteClass(id){const c=DB.classes.find(x=>x.id===id);if(!c)return;const sc=DB.students.filter(s=>s.classId===id).length;if(sc>0){toast('该班级下还有'+sc+'名学生，无法删除','error');return;}if(!confirm('确定删除「'+c.name+'」吗？'))return;DB.classes=DB.classes.filter(x=>x.id!==id);_tombstone('classes',id);saveData(DB);navigateTo('settings');toast(c.name+'已删除');}
 function showSchoolForm(){let b='';b+='<div class="form-group"><label>学校名称 <span class="req">*</span></label><input type="text" class="form-control" id="scf_name" placeholder="请输入学校名称"></div>';const f='<button class="btn btn-outline" onclick="closeModal()">取消</button><button class="btn btn-primary" onclick="saveSchool()">保存</button>';openModal('添加学校',b,f,'sm');}
 function saveSchool(){const nm=document.getElementById('scf_name').value.trim();if(!nm){toast('请输入学校名称','error');return;}if((DB.schools||[]).some(s=>s.name===nm)){toast('该学校已存在','error');return;}const mid=Math.max(0,...(DB.schools||[]).map(s=>s.id))+1;if(!DB.schools)DB.schools=[];DB.schools.push({id:mid,name:nm});saveData(DB);closeModal();navigateTo('settings');toast('学校已添加');}
-function deleteSchool(id){const s=DB.schools.find(x=>x.id===id);if(!s)return;if(!confirm('确定删除「'+s.name+'」吗？'))return;DB.schools=DB.schools.filter(x=>x.id!==id);saveData(DB);navigateTo('settings');toast(s.name+'已删除');}
+function deleteSchool(id){const s=DB.schools.find(x=>x.id===id);if(!s)return;if(!confirm('确定删除「'+s.name+'」吗？'))return;DB.schools=DB.schools.filter(x=>x.id!==id);_tombstone('schools',id);saveData(DB);navigateTo('settings');toast(s.name+'已删除');}
 function showSemesterForm(oldName){let b='';const isEdit=!!oldName;b+='<div class="form-group"><label>学期名称 <span class="req">*</span></label><input type="text" class="form-control" id="semf_name" placeholder="如：2027春季 / 2027秋季"'+(isEdit?' value="'+escapeHtml(oldName)+'"':'')+'></div><div style="font-size:12px;color:var(--text-light);margin-top:6px;">说明：添加的学期会出现在缴费管理的「全部学期」筛选中。</div>';const f='<button class="btn btn-outline" onclick="closeModal()">取消</button><button class="btn btn-primary" onclick="'+(isEdit?'saveSemesterEdit(\''+oldName.replace(/'/g,"\\'")+'\')':'saveSemester()')+'">'+(isEdit?'保存修改':'保存')+'</button>';openModal(isEdit?'编辑学期':'新建学期',b,f,'sm');}
 function saveSemester(){const nm=document.getElementById('semf_name').value.trim();if(!nm){toast('请输入学期名称','error');return;}if(!DB.semesters)DB.semesters=[];if(DB.semesters.includes(nm)){toast('该学期已存在','error');return;}DB.semesters.push(nm);DB._semesterBackup=DB.semesters.slice();saveData(DB);closeModal();navigateTo('settings');toast('学期「'+nm+'」已添加并正在同步');}
 function saveSemesterEdit(oldName){const nm=document.getElementById('semf_name').value.trim();if(!nm){toast('请输入学期名称','error');return;}if(!DB.semesters)DB.semesters=[];if(nm!==oldName&&DB.semesters.includes(nm)){toast('该学期已存在','error');return;}if(nm!==oldName){DB.fees.forEach(f=>{if(f.semester===oldName)f.semester=nm;});}DB.semesters=DB.semesters.map(x=>x===oldName?nm:x);DB._semesterBackup=DB.semesters.slice();saveData(DB);closeModal();navigateTo('settings');toast('学期已更新'+(nm!==oldName?'（已同步更新'+DB.fees.filter(f=>f.semester===nm).length+'条缴费记录）':''));}

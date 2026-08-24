@@ -693,6 +693,69 @@ async function _cloudRequest(url, options) {
   return response;
 }
 
+// ===== 条目级合并（解决多端同时操作互相覆盖的问题） =====
+function _collectionKey(col, item) {
+  if (!item) return null;
+  switch (col) {
+    case 'attendance': return 'a:' + (item.studentId) + '|' + (item.date) + '|' + (item.type || '') + '|' + (item.category || '');
+    case 'scores': return 's:' + (item.studentId) + '|' + (item.examId);
+    case 'salaries': return 'sa:' + (item.teacherId != null ? item.teacherId : ('_' + (item.id != null ? item.id : 'x'))) + '|' + (item.month || '');
+    default: if (item.id == null) return null; return String(item.id);
+  }
+}
+function _mergeTombstones(a, b) {
+  const t = Object.assign({}, a || {}, b || {});
+  const ka = a || {}, kb = b || {};
+  Object.keys(ka).forEach(function (k) { if (kb[k] != null && kb[k] > ka[k]) t[k] = kb[k]; });
+  return t;
+}
+function _mergeDB(local, remote) {
+  if (!remote) return JSON.parse(JSON.stringify(local || {}));
+  if (!local) return JSON.parse(JSON.stringify(remote || {}));
+  const merged = JSON.parse(JSON.stringify(local));
+  const localLM = Number(local.lastModified) || 0;
+  const remoteLM = Number(remote.lastModified) || 0;
+  const collections = ['students', 'teachers', 'homework', 'exams', 'fees', 'classes', 'schools', 'attendance', 'scores', 'salaries'];
+  const tomb = _mergeTombstones(local._tombstones, remote._tombstones);
+  collections.forEach(function (col) {
+    const la = Array.isArray(local[col]) ? local[col] : [];
+    const ra = Array.isArray(remote[col]) ? remote[col] : [];
+    const lmap = new Map(), rmap = new Map();
+    la.forEach(function (e) { var k = _collectionKey(col, e); if (k != null) lmap.set(k, e); });
+    ra.forEach(function (e) { var k = _collectionKey(col, e); if (k != null) rmap.set(k, e); });
+    const out = [];
+    const allKeys = new Set([...lmap.keys(), ...rmap.keys()]);
+    allKeys.forEach(function (k) {
+      var l = lmap.get(k), r = rmap.get(k);
+      var chosen, srcLM;
+      if (l && !r) { chosen = l; srcLM = localLM; }
+      else if (r && !l) { chosen = r; srcLM = remoteLM; }
+      else { if (localLM >= remoteLM) { chosen = l; srcLM = localLM; } else { chosen = r; srcLM = remoteLM; } }
+      var tk = col + ':' + k;
+      var tt = tomb[tk];
+      if (tt != null && srcLM <= tt) return;
+      out.push(chosen);
+    });
+    merged[col] = out;
+  });
+  var newer = (localLM >= remoteLM) ? local : remote;
+  Object.keys(newer).forEach(function (k) {
+    if (collections.indexOf(k) >= 0) return;
+    if (k === 'lastModified' || k === 'saveCounter' || k === '_cloudLastSyncedSC') return;
+    merged[k] = JSON.parse(JSON.stringify(newer[k]));
+  });
+  merged._tombstones = tomb;
+  merged.lastModified = Math.max(localLM, remoteLM);
+  return merged;
+}
+function _needsPropagate(merged, remote) {
+  const cols = ['students', 'teachers', 'homework', 'exams', 'fees', 'classes', 'schools', 'attendance', 'scores', 'salaries'];
+  for (var i = 0; i < cols.length; i++) {
+    if ((merged[cols[i]] || []).length > (remote[cols[i]] || []).length) return true;
+  }
+  return false;
+}
+
 function _cloudReplaceLocal(remoteDB, version) {
   Object.keys(DB).forEach(function(k) { if (k !== '_cloudLastSyncedSC') delete DB[k]; });
   Object.keys(remoteDB || {}).forEach(function(k) { DB[k] = remoteDB[k]; });
@@ -726,23 +789,20 @@ async function _cloudFetchSC() {
   return record ? (Number(record.version) || 0) : 0;
 }
 
-async function _cloudPush(localDB) {
+async function _cloudPush(localDB, _depth) {
   if (_cloudSyncing) { _cloudSavePending = true; return; }
   _cloudSyncing = true;
   _updateSyncIndicator('syncing');
   try {
     const record = await _cloudFetchRecord();
     const remoteVersion = record ? (Number(record.version) || 0) : 0;
-    // 发现其他设备已经保存过更晚的数据时，优先拉取，防止旧页面覆盖新增、修改或删除。
-    if (record && remoteVersion > (localDB._cloudLastSyncedSC || 0) && (record.payload || {}).lastModified > (localDB.lastModified || 0)) {
-      _cloudReplaceLocal(record.payload, remoteVersion);
-      toast('检测到其他设备刚更新数据，请确认后再次保存', 'warning');
-      return;
-    }
+    const remote = record ? (record.payload || null) : null;
+    // 条目级合并：把云端已有数据与本地改动合并，避免整包覆盖导致其他设备的新增/修改丢失。
+    const merged = _mergeDB(localDB, remote);
     const version = remoteVersion + 1;
-    localDB.saveCounter = Math.max(localDB.saveCounter || 0, version);
-    localDB._cloudLastSyncedSC = version;
-    const payload = JSON.parse(JSON.stringify(localDB));
+    merged.saveCounter = Math.max(localDB.saveCounter || 0, version);
+    merged._cloudLastSyncedSC = version;
+    const payload = JSON.parse(JSON.stringify(merged));
     delete payload._cloudLastSyncedSC;
     const body = { id: 'current', payload: payload, version: version, updated_at: new Date().toISOString() };
     if (record) {
@@ -752,17 +812,20 @@ async function _cloudPush(localDB) {
       });
       const rows = await saved.json();
       if (!Array.isArray(rows) || rows.length !== 1) {
+        // 另一台设备抢先保存，重新合并后重试（最多 2 次）。
+        if ((_depth || 0) >= 2) { throw new Error('同步冲突，请稍后重试'); }
         const latest = await _cloudFetchRecord();
-        if (latest && latest.payload) _cloudReplaceLocal(latest.payload, Number(latest.version) || 0);
-        throw new Error('其他设备刚保存了数据；本机已刷新最新版本，请确认后重新保存');
+        const latestMerged = _mergeDB(localDB, latest ? latest.payload : null);
+        _cloudReplaceLocal(latestMerged, Number(latest ? latest.version : 0) || 0);
+        _cloudSyncing = false;
+        return _cloudPush(DB, (_depth || 0) + 1);
       }
     } else {
       await _cloudRequest(SUPABASE_STATE_URL, {
         method: 'POST', headers: _cloudHeaders({ 'Prefer': 'return=representation' }), body: JSON.stringify(body)
       });
     }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(localDB));
-    _cloudLastSC = version;
+    _cloudReplaceLocal(merged, version);
     _cloudOnline = true;
     _updateSyncIndicator('online');
   } catch (e) {
@@ -787,7 +850,8 @@ async function _cloudPoll() {
     if (record && remoteVersion > _cloudLastSC) {
       _cloudSyncing = true;
       _updateSyncIndicator('syncing');
-      _cloudReplaceLocal(record.payload, remoteVersion);
+      const merged = _mergeDB(DB, record.payload);
+      _cloudReplaceLocal(merged, remoteVersion);
       _cloudOnline = true;
       _updateSyncIndicator('online');
       var modal = document.getElementById('modalOverlay');
@@ -797,6 +861,7 @@ async function _cloudPoll() {
       } else {
         toast('数据已更新，关闭弹窗后可查看', 'info');
       }
+      if (_needsPropagate(merged, record.payload)) { _cloudSyncing = false; _cloudPush(DB); }
     } else {
       _cloudOnline = true;
       _updateSyncIndicator('online');
@@ -815,10 +880,12 @@ async function _cloudInit() {
     _updateSyncIndicator('syncing');
     const record = await _cloudFetchRecord();
     if (record && record.payload && (Number(record.version) || 0) > 0) {
-      // 新设备统一以共享云端数据为准，避免携带旧本地数据的页面覆盖最新记录。
-      _cloudReplaceLocal(record.payload, Number(record.version) || 0);
+      // 新设备统一以共享云端数据为准，但保留本机尚未保存的本地改动（合并而非整包覆盖）。
+      const merged = _mergeDB(DB, record.payload);
+      _cloudReplaceLocal(merged, Number(record.version) || 0);
       _cloudOnline = true;
       _updateSyncIndicator('online');
+      if (_needsPropagate(merged, record.payload)) { _cloudSyncing = false; _cloudPush(DB); }
       if (typeof currentUser !== 'undefined' && currentUser && typeof navigateTo === 'function') navigateTo(currentPage);
     } else {
       // 首次迁移：只有云端尚未创建共享记录时，才上传当前 H 盘数据作为初始数据。
@@ -877,11 +944,13 @@ async function manualSync() {
       new Promise(function(_, reject) { setTimeout(function() { reject(new Error('同步请求超时，请稍后重试')); }, 12000); })
     ]);
     if (record && record.payload && (Number(record.version) || 0) > 0) {
-      _cloudReplaceLocal(record.payload, Number(record.version) || 0);
+      const merged = _mergeDB(DB, record.payload);
+      _cloudReplaceLocal(merged, Number(record.version) || 0);
       _cloudOnline = true;
       _updateSyncIndicator('online');
       if (typeof navigateTo === 'function') navigateTo(currentPage);
       toast('已从云端更新，版本 ' + record.version, 'success');
+      if (_needsPropagate(merged, record.payload)) { _cloudSyncing = false; _cloudPush(DB); }
     } else {
       _cloudOnline = true;
       _updateSyncIndicator('online');
